@@ -61,6 +61,7 @@ log = logging.getLogger("atlas.live")
 
 BUDGET_WARNING_TURNS = 5
 FALLBACK_MAX_CHARS = 12_000
+GATHERED_MAX_CHARS = 200_000  # tool results kept for the rescue report (newest first when over)
 DEFAULT_WEB_SEARCH_TOOL = "web_search_20260318"
 
 
@@ -255,7 +256,8 @@ class AgentRun:
         self.deliverables: list[Attachment] = []
         self._files: FileTools | None = None
         self.notes: list[str] = []  # the agent's text along the way (for the fallback report)
-        self.turns = 0  # assistant turns so far (the turn-budget warning in browser results uses it)
+        self.gathered: list[str] = []  # tool results as the agent got them (for the rescue report, sdk.py)
+        self.turns = 0  # assistant turns so far (the turn-budget warning in tool results uses it)
         self.last_images: list[tuple[str, bytes]] = []  # images of the last browser result, for the model
         self.approved = False  # the human approved a request_approval of this run (unlocks confirm=true clicks)
         self._browser: browser_mod.BrowserSession | None = None
@@ -380,16 +382,45 @@ class AgentRun:
             await self._evidence(kind, ref, detail, ok)
         self.deliverables += res.attachments
         self.last_images = res.images
-        return res.text + self._budget_warning(), res.ok
+        return res.text, res.ok
 
     def _budget_warning(self) -> str:
-        """Browser work eats turns; without a warning the run ends mid-browse and everything seen is lost."""
+        """Without a warning the run ends mid-read and everything seen is lost."""
         left = self.max_turns - self.turns - 1
-        if left > BUDGET_WARNING_TURNS:
+        if left > min(BUDGET_WARNING_TURNS, self.max_turns // 3):  # small budgets: warn later
             return ""
-        return (f"\n\n⚠ Turn budget: about {max(left, 0)} turn(s) left. Stop browsing now and call submit_report "
-                "with every figure you have already seen (value, unit, page, filters, period), the files you saved, "
-                "and in `unresolved` what you could not read.")
+        return (f"\n\n⚠ Turn budget: about {max(left, 0)} turn(s) left. Stop reading or browsing now: make any write "
+                "the task still needs, then call submit_report with everything you already have (each figure with "
+                "value, unit, page or source, filters, period), the files you saved, and in `unresolved` what you "
+                "could not read.")
+
+    def _keep(self, name: str, data: dict[str, Any], text: str, ok: bool) -> str:
+        """Remember a tool result for the rescue report; returns it with the turn-budget warning."""
+        if ok:
+            args = _short(json.dumps(data, ensure_ascii=False, default=str), 300)
+            self.gathered.append(f"### {name} {args}\n{text}")
+        return text + self._budget_warning()
+
+    def gathered_block(self) -> str:
+        """Everything the tools returned in this run, oldest first; when too long, the oldest are dropped."""
+        kept: list[str] = []
+        room = GATHERED_MAX_CHARS
+        for item in reversed(self.gathered):
+            if len(item) > room:
+                if not kept:  # never empty: at least the start of the newest result
+                    kept.append(item[:room] + "\n… [cut]")
+                break
+            kept.append(item)
+            room -= len(item)
+        dropped = len(self.gathered) - len(kept)
+        head = ("# Your work so far\nYou already worked on this task and ran out of turns before reporting. These are "
+                "your tool results. You can't call any other tool: do the task now with this material and deliver it "
+                "in submit_report. Put what is missing in `unresolved`; claim no action that isn't here.")
+        if dropped:
+            head += f"\n({dropped} older result(s) left out for length: say so in limitations if it matters.)"
+        if self.notes:
+            head += "\n\n## Your notes\n" + "\n".join(self.notes)[-FALLBACK_MAX_CHARS:]
+        return head + "\n\n" + "\n\n".join(reversed(kept))
 
     async def close(self) -> None:
         """Release what the run opened (the browser)."""
@@ -467,15 +498,19 @@ class AgentRun:
                 elif name in FileTools.NAMES:
                     self.last_images = []
                     out, ok = await self._file_tool(name, data)
+                    out = self._keep(name, data, out, ok)
                     results.append(_tool_result(tu.id, out, error=not ok, images=self.last_images))
                 elif name in browser_mod.NAMES:
                     out, ok = await self._browser_tool(name, data)
+                    out = self._keep(name, data, out, ok)
                     results.append(_tool_result(tu.id, out, error=not ok, images=self.last_images))
                 elif name in suitetools.NAMES:
                     out, ok = await self._suite_tool(name, data)
+                    out = self._keep(name, data, out, ok)
                     results.append(_tool_result(tu.id, out, error=not ok))
                 elif name in flowtools.NAMES:
                     out, ok = await self._flow_tool(name, data)
+                    out = self._keep(name, data, out, ok)
                     results.append(_tool_result(tu.id, out, error=not ok))
                 else:
                     results.append(_tool_result(tu.id, f"Unknown tool '{name}'.", error=True))

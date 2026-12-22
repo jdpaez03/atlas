@@ -417,3 +417,53 @@ def test_http_config_and_live_on_subscription(monkeypatch):
         cfg = client.get("/config").json()
         assert cfg["backend"] == "api" and cfg["cost_basis"] == "api" and cfg["live_hint"] is None
         assert client.post("/reset").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# nothing an agent read is lost
+# ---------------------------------------------------------------------------
+
+
+def test_tool_results_always_reach_the_model_inline():
+    """Over ~50k characters Claude Code would save the result to a file our agents can't open."""
+    from atlas.live import files, sdk, suitetools
+
+    ex = SubscriptionExecutor(query=FakeClaudeSDK())
+    tool = ex.tool("suite_read", "x", {"type": "object", "properties": {}}, None)
+    assert tool.annotations.maxResultSizeChars == sdk.RESULT_INLINE_CHARS
+    assert sdk.RESULT_INLINE_CHARS > max(suitetools.MAX_READ_CHARS, files.DEFAULT_MAX_CHARS) * 2
+    assert ex.options(model="sonnet", system_file="x", tools=[tool], web=False,
+                      max_turns=2).env["MAX_MCP_OUTPUT_TOKENS"] == sdk.MCP_OUTPUT_TOKENS
+
+
+def _out_of_turns(registry, rescue: list | None):
+    sdk = FakeClaudeSDK()
+    sdk.when(stage("PLANNING"), plan(t("b", "oracle", "Check B")))
+    sdk.when(lambda s: "# Your work so far" in s.prompt, *([rescue] if rescue else []))
+    sdk.when(lambda s: "Your task: Check B" in s.prompt and "# Your work so far" not in s.prompt,
+             [call("list_files", {}), say("PC-012 looks done"), call("list_files", {}), say("never gets here")])
+    sdk.when(stage("REVIEW"), NO_FOLLOWUPS)
+    sdk.when(stage("CONSOLIDATION"), MISSION_REPORT)
+
+    async def go():
+        store, engine = make_sub(registry, sdk, max_turns=3)
+        m = await engine.start("x", "corporate")
+        await asyncio.wait_for(engine.wait(m.id), 3)
+        return store
+
+    return sdk, asyncio.run(go()).snapshot().agent_reports[0]
+
+
+def test_out_of_turns_writes_the_report_from_what_it_gathered(registry):
+    sdk, rep = _out_of_turns(registry, [report("PC-012 can be closed"), say("done")])
+    assert rep.findings[0].statement == "PC-012 can be closed" and rep.findings[0].kind == "FACT"
+    assert not any("Auto-wrapped" in x for x in rep.limitations)
+    rescue = sdk.sessions[2]
+    assert list(rescue.tools) == ["mcp__atlas__submit_report"]  # it can only report
+    assert "### list_files" in rescue.prompt and "PC-012 looks done" in rescue.prompt
+    assert any("Turn budget: about" in text for _, text, _ in sdk.sessions[1].results)
+
+
+def test_failed_rescue_still_falls_back(registry):
+    _, rep = _out_of_turns(registry, [api_error("rate_limit", "usage limit reached", status=429)])
+    assert any("Auto-wrapped" in x for x in rep.limitations) and "PC-012 looks done" in rep.findings[0].statement

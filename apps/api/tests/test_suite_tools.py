@@ -182,3 +182,37 @@ def test_report_plan_shows_before_after_and_appends_the_comment(suite):
         {"codigo": "PC-013", "estatus": "en_proceso", "comentario": "ya empezó"}]}))
     text = asyncio.run(suitetools.execute(partial))
     assert "1 report(s) captured (PC-012); 1 failed" in text and "PC-013" in text
+
+
+def test_long_reads_come_in_pages_and_lose_nothing(monkeypatch):
+    rows = [{"codigo": f"PC-{i:03}", "titulo": "Lista de precios", "avance_pct": 0, "congelado": False,
+             "comentario": None, "involucrados": []} for i in range(200)]
+    monkeypatch.setattr(suitetools, "MAX_READ_CHARS", 3000)
+    offset, pages = 0, []
+    while True:
+        page = suitetools._compact({"todos": rows}, offset)
+        body, sep, more = page.partition("\n[more: ")
+        assert len(body) <= 3000
+        pages.append(body)
+        if not sep:
+            break
+        assert body.endswith("},")  # cut between rows
+        offset = int(more.rsplit("offset=", 1)[1].rstrip("]"))
+    got = json.loads("".join(pages))["todos"]
+    assert [r["codigo"] for r in got] == [r["codigo"] for r in rows]
+    assert got[0] == {"codigo": "PC-000", "titulo": "Lista de precios", "avance_pct": 0, "congelado": False}
+    with pytest.raises(suitetools.SuiteToolError, match="past the end"):
+        suitetools._compact({"todos": rows}, 10**6)
+
+
+def test_suite_calls_are_not_reported_as_an_external_agent():
+    from atlas.core.models import AgentReport, Evidence
+    from atlas.live.auditor import precheck
+
+    def lines(ref: str) -> str:
+        ev = Evidence(mission_id="m", task_id="t", agent_id="argos", kind="external_call", ref=ref)
+        return " ".join(precheck(AgentReport(mission_id="m", task_id="t", agent_id="argos", asked_to="x",
+                                             evidence=[ev])).lines)
+
+    assert "self-reported" not in lines("PAGA Suite GET /rocks")
+    assert "self-reported" in lines("https://agent.example/run")

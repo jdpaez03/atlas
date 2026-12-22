@@ -61,7 +61,9 @@ SUITE_READ_TOOL: dict[str, Any] = {
         "the open ones), 'issues' = the issues list (estado: 'abiertos'), 'junta' = the meeting view of a week "
         "(default the current one: each to-do's report, semáforo, who needs help), 'contexto' = the current "
         "week (its id, clave, estado abierta/cerrada, cierra_en) and the catalogs (projects, people), "
-        "'resumen' = a week's summary (needs semana_id), 'rocks' = the quarter's Rocks with their status."
+        "'resumen' = a week's summary (needs semana_id), 'rocks' = the quarter's Rocks with their status. "
+        "Fields without a value are left out. Long results come in pages: read them all (offset) before you "
+        "conclude that something isn't there."
     ),
     "input_schema": {
         "type": "object",
@@ -69,6 +71,8 @@ SUITE_READ_TOOL: dict[str, Any] = {
             "what": {"type": "string", "enum": list(READ_WHAT)},
             "semana_id": {"type": "integer", "description": "a week id (junta, resumen)"},
             "estado": {"type": "string", "description": "todos: 'vivos' or a state; issues: 'abiertos'"},
+            "offset": {"type": "integer", "minimum": 0,
+                       "description": "long results come in pages: the offset the previous page told you"},
         },
         "required": ["what"],
     },
@@ -232,11 +236,27 @@ def _client():
         raise SuiteToolError(str(exc)) from exc
 
 
-def _compact(payload: Any) -> str:
-    text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
-    if len(text) > MAX_READ_CHARS:
-        text = text[:MAX_READ_CHARS] + f"… [truncated: {len(text) - MAX_READ_CHARS} more characters; filter with estado]"
-    return text
+def _prune(value: Any) -> Any:
+    """Drop the fields that carry nothing (null, "", [], {}); false and 0 stay."""
+    if isinstance(value, dict):
+        return {k: p for k, v in value.items() if (p := _prune(v)) not in (None, "", [], {})}
+    if isinstance(value, list):
+        return [_prune(v) for v in value]
+    return value
+
+
+def _compact(payload: Any, offset: int = 0) -> str:
+    """The payload as JSON, one page of at most MAX_READ_CHARS cut between rows, with how to get the next one."""
+    text = json.dumps(_prune(payload), ensure_ascii=False, default=str, separators=(",", ":"))
+    if offset and offset >= len(text):
+        raise SuiteToolError(f"offset {offset} is past the end ({len(text)} characters)")
+    end = offset + MAX_READ_CHARS
+    if end >= len(text):
+        return text[offset:]
+    cut = text.rfind("},{", offset + MAX_READ_CHARS // 2, end)
+    end = cut + 2 if cut >= 0 else end
+    return (text[offset:end] + f"\n[more: characters {offset}-{end} of {len(text)}; call suite_read again with the "
+            f"same arguments and offset={end}]")
 
 
 async def read(data: dict[str, Any]) -> tuple[str, str]:
@@ -262,10 +282,14 @@ async def read(data: dict[str, Any]) -> tuple[str, str]:
     else:
         path = f"/{what}" if what == "rocks" else f"/l10/{what}"
     try:
+        offset = max(0, int(data.get("offset") or 0))
+    except (TypeError, ValueError) as exc:
+        raise SuiteToolError("offset must be a number") from exc
+    try:
         payload = await _client().get(path)
     except (SuiteError, CheckNotConfigured) as exc:
         raise SuiteToolError(str(exc)) from exc
-    return f"PAGA Suite GET {path}:\n{_compact(payload)}", path
+    return f"PAGA Suite GET {path}:\n{_compact(payload, offset)}", path + (f" (offset {offset})" if offset else "")
 
 
 def _clean_date(raw: str) -> str:

@@ -66,3 +66,8 @@ The Monday meeting reviews the week that is still **open** (opened at the previo
 6. Run `suite_read todos vivos`, then call `suite_add_todos` with only the new ones. You approve.
 
 If no week is open, new to-dos exist in the Suite but get their report rows when the next week is opened (`suite_open_week`).
+
+## Long reads
+
+`suite_read` leaves out empty fields and returns pages of at most 60k characters, cut between rows. Each page says
+the `offset` of the next one.

@@ -34,6 +34,7 @@ ISSUE_KINDS = ["unsupported", "mislabeled", "inconsistent", "calculation", "stal
 SEVERITIES = ["LOW", "MEDIUM", "HIGH"]
 MAX_EVIDENCE_LINES = 40
 MAX_REPORT_CHARS = 6000
+SYSTEM_CALLS = ("PAGA Suite", "Power Automate")  # evidence refs of the calls ATLAS makes itself (runtime.py)
 
 SUBMIT_AUDIT_TOOL: dict[str, Any] = {
     "name": "submit_audit",
@@ -105,7 +106,8 @@ def precheck(report: AgentReport) -> Precheck:
     acted = [e for e in report.evidence if e.ok and e.kind != "approval"]
     if facts and not acted:
         out.lines.append("No recorded actions for this task: its facts rest only on the context and its inputs")
-    if any(e.kind == "external_call" for e in report.evidence):
+    # ATLAS's own calls to PAGA Suite / Power Automate are system records, not an external agent's word
+    if any(e.kind == "external_call" and not e.ref.startswith(SYSTEM_CALLS) for e in report.evidence):
         out.lines.append("External agent: its actions are self-reported (ATLAS recorded only the call)")
     failed = [e for e in report.evidence if not e.ok]
     if failed:
