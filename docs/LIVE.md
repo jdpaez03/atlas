@@ -53,6 +53,11 @@ follow-ups, mission report) and running one agent task.
   consultations), unless `ATLAS_ORCHESTRATOR_MODEL` / `ATLAS_MODEL` / `ATLAS_FAST_MODEL` are set.
 - **Web search** is on by default for research agents (it's included in the plan); `ATLAS_WEB_SEARCH=0`
   turns it off. Each search or fetch is a turn, so the default `ATLAS_MAX_TURNS` is 12 on this backend.
+  An agent's YAML can raise its own budget with `max_turns` (ARGOS and ALFRED: 30).
+- **Long tool results:** Claude Code saves results over ~50k characters to a file that ATLAS agents can't open. ATLAS's
+  tools raise that limit (`maxResultSizeChars`, `MAX_MCP_OUTPUT_TOKENS` in `sdk.py`) and page their own output.
+- **Out of turns:** tool results warn when few turns are left. If the session still ends without `submit_report`, one
+  short session with only that tool writes the report from what the agent had read. Wrapping raw text is the last resort.
 - **Usage.** Each session's tokens and the SDK's `total_cost_usd` go to the mission's usage. On a plan that
   cost is the **API-equivalent** value (what the tokens would cost on the API), not a bill:
   `cost_basis: "api_equivalent"`.

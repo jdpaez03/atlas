@@ -6,6 +6,7 @@ color: "#fbbf24"
 adapter: claude
 capabilities: [monitoring, change_detection, anomaly_detection, consistency_checks]
 tools: [web_fetch, schedule_check, send_message, raise_alert, submit_report]
+max_turns: 30  # Suite + transcript + dashboards take more than the default 12
 permissions:
   max_parallel_tasks: 5
 system_prompt: |

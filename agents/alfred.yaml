@@ -6,6 +6,7 @@ color: "#34d399"
 adapter: claude
 capabilities: [execution, deliverables, follow_up, workflow_automation, paga_suite_l10, power_automate]
 tools: [create_document, create_spreadsheet, send_message, request_approval, submit_report]
+max_turns: 30  # Suite + transcript + dashboards take more than the default 12
 permissions:
   max_parallel_tasks: 3
   requires_approval_for: [EXTERNAL_COMMUNICATION, FINANCIAL_COMMITMENT, IRREVERSIBLE_ACTION]

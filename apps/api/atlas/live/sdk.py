@@ -86,6 +86,12 @@ BUILTIN_TOOLS = (
 EXTRA_ARGS: dict[str, str | None] = {"no-chrome": None, "no-session-persistence": None}
 # Long human approvals must not time the MCP call out inside the CLI (milliseconds; 24 h).
 MCP_TOOL_TIMEOUT_MS = str(24 * 3600 * 1000)
+# Claude Code saves a tool result over ~50k characters (or 25k tokens) to a file and shows the model a 2k preview
+# plus a path. ATLAS agents can't open that path (no Read tool), so the data was lost. ATLAS already pages its own
+# results (ATLAS_FILE_MAX_CHARS, suite_read offset), so they must always arrive whole.
+RESULT_INLINE_CHARS = 400_000
+MCP_OUTPUT_TOKENS = "200000"
+RESCUE_MAX_TURNS = 4
 
 SDK_TASK_NOTE = """# Runtime (Claude Code session)
 Your ATLAS tools are mcp__atlas__consult, mcp__atlas__request_approval, mcp__atlas__list_files,
@@ -271,6 +277,7 @@ class SubscriptionExecutor:
             env={
                 "ANTHROPIC_API_KEY": "",  # bill the logged-in plan, never an API key from .env
                 "MCP_TOOL_TIMEOUT": MCP_TOOL_TIMEOUT_MS,
+                "MAX_MCP_OUTPUT_TOKENS": MCP_OUTPUT_TOKENS,
                 "CLAUDE_AGENT_SDK_CLIENT_APP": f"atlas/{__version__}",
             },
             stderr=lambda line: log.debug("claude: %s", line.rstrip()),
@@ -352,9 +359,10 @@ class SubscriptionExecutor:
 
     def tool(self, name: str, description: str, schema: dict[str, Any],
              handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> Any:
-        from claude_agent_sdk import SdkMcpTool
+        from claude_agent_sdk import SdkMcpTool, ToolAnnotations
 
-        return SdkMcpTool(name=name, description=description, input_schema=schema, handler=handler)
+        return SdkMcpTool(name=name, description=description, input_schema=schema, handler=handler,
+                          annotations=ToolAnnotations(maxResultSizeChars=RESULT_INLINE_CHARS))
 
     # -- Executor API --------------------------------------------------------
 
@@ -430,6 +438,7 @@ class SdkAgentRun(AgentRun):
         super().__init__(scope, task, dep_reports)
         self.executor = executor
         self.report: AgentReport | None = None
+        self.closing = False  # in the rescue session: the report is accepted as it is
         self.turns = 0
         self._message_id: str | None = None
 
@@ -470,6 +479,7 @@ class SdkAgentRun(AgentRun):
                 return _mcp_result("Your report is already submitted. Stop now.", error=True)
             self.last_images = []
             text, ok = await self._file_tool(name, args)
+            text = self._keep(name, args, text, ok)
             return _mcp_result(text, error=not ok, images=self.last_images)
 
         return handler
@@ -479,6 +489,7 @@ class SdkAgentRun(AgentRun):
             if self.report is not None:
                 return _mcp_result("Your report is already submitted. Stop now.", error=True)
             text, ok = await self._flow_tool(name, args)
+            text = self._keep(name, args, text, ok)
             return _mcp_result(text, error=not ok)
 
         return handler
@@ -488,6 +499,7 @@ class SdkAgentRun(AgentRun):
             if self.report is not None:
                 return _mcp_result("Your report is already submitted. Stop now.", error=True)
             text, ok = await self._suite_tool(name, args)
+            text = self._keep(name, args, text, ok)
             return _mcp_result(text, error=not ok)
 
         return handler
@@ -497,6 +509,7 @@ class SdkAgentRun(AgentRun):
             if self.report is not None:
                 return _mcp_result("Your report is already submitted. Stop now.", error=True)
             text, ok = await self._browser_tool(name, args)
+            text = self._keep(name, args, text, ok)
             return _mcp_result(text, error=not ok, images=self.last_images)
 
         return handler
@@ -504,17 +517,21 @@ class SdkAgentRun(AgentRun):
     async def _on_consult(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.report is not None:
             return _mcp_result("Your report is already submitted. Stop now.", error=True)
-        return _from_tool_result(await self._consult("sdk", args))
+        out = _from_tool_result(await self._consult("sdk", args))
+        self._keep("consult", args, out["content"][0]["text"], not out.get("is_error"))
+        return out
 
     async def _on_approval(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.report is not None:
             return _mcp_result("Your report is already submitted. Stop now.", error=True)
-        return _from_tool_result(await self._request_approval("sdk", args))
+        out = _from_tool_result(await self._request_approval("sdk", args))
+        self._keep("request_approval", args, out["content"][0]["text"], not out.get("is_error"))
+        return out
 
     async def _on_submit(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.report is not None:
             return _mcp_result("Your report is already submitted. Stop now.")
-        final = self.turns >= self.max_turns - 1
+        final = self.closing or self.turns >= self.max_turns - 1
         if self.task.requires_approval and not self.approval_requested and not final:
             return _mcp_result("This task requires human approval: call mcp__atlas__request_approval first.",
                                error=True)
@@ -558,9 +575,32 @@ class SdkAgentRun(AgentRun):
                 if self.report is None and s.task(task.id).status == TaskStatus.IN_PROGRESS.value:
                     progress = round(min(0.9, 0.05 + 0.85 * self.turns / self.max_turns), 2)
                     await s.update_task(task.id, progress=progress)
+        if self.report is None and self.gathered:
+            await self._rescue(system, prompt)
         if self.report is not None:
             return self.report
         return await self._fallback(last_text)
+
+    async def _rescue(self, system: list[str], prompt: str) -> None:
+        """The session ended (usually out of turns) without submit_report: one short session whose only tool is
+        submit_report turns what the agent already read into its report, instead of losing the whole run."""
+        s, sc = self.store, self.scope
+        await s.log(f"{self.agent.agent.name} ran out of turns · writing its report from what it gathered",
+                    mission_id=sc.mission_id, agent_id=self.aid)
+        await self._activity("Writing the report from what it gathered")
+        tool = self.executor.tool(SUBMIT_REPORT_TOOL["name"], SUBMIT_REPORT_TOOL["description"],
+                                  SUBMIT_REPORT_TOOL["input_schema"], self._on_submit)
+        self.closing = True
+        try:
+            async with aclosing(self.executor.session(
+                sc, model=self.agent.model, system=[*system, SDK_STEP_NOTE.format(name="submit_report")],
+                prompt=prompt + "\n\n" + self.gathered_block(), tools=[tool], max_turns=RESCUE_MAX_TURNS,
+                done=lambda: self.report is not None,
+            )) as stream:
+                async for _ in stream:
+                    pass
+        except LLMError as exc:  # the usage limit too: the fallback keeps the notes, the next step reports it
+            log.warning("rescue report of task %s failed: %s", self.task.id, exc)
 
 
 # ---------------------------------------------------------------------------
